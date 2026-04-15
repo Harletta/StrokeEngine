@@ -822,9 +822,31 @@ void StrokeEngine::_sensorlessHomingProcedure() {
 #ifdef DEBUG_TALKATIVE
     Serial.println("Finding Home Sensorless");
 #endif
-    float currentSensorOffset = (_getAnalogAveragePercent(_sensorlessHomeingCurrentPin, 1000));
-    float current = _getAnalogAveragePercent(_sensorlessHomeingCurrentPin, 200) - currentSensorOffset;
+    // Notes:
+    // - "current" is derived from ADC percent (0..100) minus an offset baseline.
+    // - Sensorless homing is inherently noisy; use debouncing and timeouts to
+    //   avoid false trips or infinite runs into hard stops.
+    const uint32_t kHomingTimeoutMs = 40000;
+    const uint16_t kBaselineSamples = 1000;
+    const uint16_t kRunSamples = 50;
+    const uint8_t kDebounceCount = 4;
+    const float kBackoffMm = 5.0f;
+    const float kMaxSearchMm = 600.0f;
+
+    const int32_t stepsPerMm = int32_t(_motor->stepsPerMillimeter);
+    const int32_t backoffSteps = max<int32_t>(1, int32_t(kBackoffMm * _motor->stepsPerMillimeter));
+    const int32_t maxSearchSteps = max<int32_t>(backoffSteps * 2, int32_t(kMaxSearchMm * _motor->stepsPerMillimeter));
+
+    const uint32_t startMs = millis();
     long lastMillisMessage = 0;
+
+    auto elapsedMs = [&]() -> uint32_t { return millis() - startMs; };
+
+    float currentSensorOffset = (_getAnalogAveragePercent(_sensorlessHomeingCurrentPin, kBaselineSamples));
+    auto readCurrent = [&](int samples) -> float {
+        return _getAnalogAveragePercent(_sensorlessHomeingCurrentPin, samples) - currentSensorOffset;
+    };
+    float current = readCurrent(kRunSamples);
 
     // Set feedrate for homing
     servo->setSpeedInHz(_homeingSpeed);
@@ -837,21 +859,41 @@ void StrokeEngine::_sensorlessHomingProcedure() {
     servo->enableOutputs();
     vTaskDelay(100 / portTICK_PERIOD_MS);
     if(_abortHoming) return;
+    if (elapsedMs() > kHomingTimeoutMs) return;
 
 #ifdef DEBUG_TALKATIVE
-    Serial.print(_getAnalogAveragePercent(_sensorlessHomeingCurrentPin, 500) - currentSensorOffset);
+    Serial.print(readCurrent(500));
     Serial.print(",");
     Serial.println(servo->getCurrentPosition() / _motor->stepsPerMillimeter);
 
     Serial.println("Sensorless homing move");
 #endif
-    servo->runForward();
+    // Phase 1: search forward until stall (over-current), with debounce + timeout.
+    // Use a bounded move so we can detect failure deterministically.
+    servo->move(maxSearchSteps, false);
 
-    current = _getAnalogAveragePercent(_sensorlessHomeingCurrentPin, 200) - currentSensorOffset;
-    while (current < _sensorlessHomeingCurrentLimit)
-    {
-        if(_abortHoming) return;
-        current = _getAnalogAveragePercent(_sensorlessHomeingCurrentPin, 200) - currentSensorOffset;
+    current = readCurrent(kRunSamples);
+    uint8_t overCount = 0;
+    while (true) {
+        if (_abortHoming) return;
+        if (elapsedMs() > kHomingTimeoutMs) {
+            // Fail safe: disable and mark undefined
+            servo->stopMove();
+            while (servo->isRunning()) vTaskDelay(20 / portTICK_PERIOD_MS);
+            servo->disableOutputs();
+            _state = UNDEFINED;
+            _isHomed = false;
+            if (_callBackHomeing != NULL) _callBackHomeing(false);
+            return;
+        }
+
+        current = readCurrent(kRunSamples);
+        if (current >= _sensorlessHomeingCurrentLimit) {
+            overCount++;
+        } else {
+            overCount = 0;
+        }
+
 #ifdef DEBUG_TALKATIVE
         if(millis() - lastMillisMessage > 200) {
             Serial.print(current);
@@ -860,25 +902,61 @@ void StrokeEngine::_sensorlessHomingProcedure() {
             lastMillisMessage = millis();
         }
 #endif
+
+        // If the bounded move finished without a stall, treat as failure.
+        if (!servo->isRunning()) {
+            servo->disableOutputs();
+            _state = UNDEFINED;
+            _isHomed = false;
+            if (_callBackHomeing != NULL) _callBackHomeing(false);
+            return;
+        }
+
+        if (overCount >= kDebounceCount) {
+            break;
+        }
 
         // Let other tasks run
         vTaskDelay(10 / portTICK_PERIOD_MS);
     }
 
+    // Stop and define the forward hard stop as position 0 (temporarily).
     servo->forceStopAndNewPosition(0);
 #ifdef DEBUG_TALKATIVE
     Serial.println("Sensorless found max");
 #endif
 
-    servo->runBackward();
+    // Back off from the hard stop to reduce mechanical load.
+    servo->move(-backoffSteps, true);
+    if (_abortHoming) return;
+    if (elapsedMs() > kHomingTimeoutMs) return;
 
     vTaskDelay(300 / portTICK_PERIOD_MS);
 
-    current = _getAnalogAveragePercent(_sensorlessHomeingCurrentPin, 200) - currentSensorOffset;
-    while (current < _sensorlessHomeingCurrentLimit)
-    {
-        if(_abortHoming) return;
-        current = _getAnalogAveragePercent(_sensorlessHomeingCurrentPin, 200) - currentSensorOffset;
+    // Phase 2: search backward until stall, bounded + debounce + timeout.
+    servo->move(-maxSearchSteps, false);
+
+    current = readCurrent(kRunSamples);
+    overCount = 0;
+    while (true) {
+        if (_abortHoming) return;
+        if (elapsedMs() > kHomingTimeoutMs) {
+            servo->stopMove();
+            while (servo->isRunning()) vTaskDelay(20 / portTICK_PERIOD_MS);
+            servo->disableOutputs();
+            _state = UNDEFINED;
+            _isHomed = false;
+            if (_callBackHomeing != NULL) _callBackHomeing(false);
+            return;
+        }
+
+        current = readCurrent(kRunSamples);
+        if (current >= _sensorlessHomeingCurrentLimit) {
+            overCount++;
+        } else {
+            overCount = 0;
+        }
+
 #ifdef DEBUG_TALKATIVE
         if(millis() - lastMillisMessage > 200) {
             Serial.print(current);
@@ -887,15 +965,42 @@ void StrokeEngine::_sensorlessHomingProcedure() {
             lastMillisMessage = millis();
         }
 #endif
+
+        // If the bounded move finished without a stall, treat as failure.
+        if (!servo->isRunning()) {
+            servo->disableOutputs();
+            _state = UNDEFINED;
+            _isHomed = false;
+            if (_callBackHomeing != NULL) _callBackHomeing(false);
+            return;
+        }
+
+        if (overCount >= kDebounceCount) {
+            break;
+        }
+
         // Let other tasks run
         vTaskDelay(10 / portTICK_PERIOD_MS);
     }
 
     if(_abortHoming) return;
 
-    _physics->physicalTravel = abs(servo->getCurrentPosition()) / _motor->stepsPerMillimeter;
+    // We reached the rear hard stop. The distance between the two hard stops is the rail length.
+    servo->stopMove();
+    while (servo->isRunning()) vTaskDelay(20 / portTICK_PERIOD_MS);
+
+    const int32_t rearHardStopPosSteps = servo->getCurrentPosition(); // expected negative
+    const int32_t travelSteps = abs(rearHardStopPosSteps);
+    _physics->physicalTravel = float(travelSteps) / _motor->stepsPerMillimeter;
     _travel = (_physics->physicalTravel - (2 * _physics->keepoutBoundary));
     _maxStep = int(0.5 + _travel * _motor->stepsPerMillimeter);
+
+    // Define home at the rear hard stop with keepout boundary offset.
+    // Back off from the rear hard stop first, then set the coordinate system.
+    servo->forceStopAndNewPosition(rearHardStopPosSteps);
+    servo->move(backoffSteps, true);
+    if (_abortHoming) return;
+
     servo->forceStopAndNewPosition(-_motor->stepsPerMillimeter * _physics->keepoutBoundary);
     
 #ifdef DEBUG_TALKATIVE
